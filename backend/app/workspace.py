@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""跑 iverilog 仿真与 yosys 综合；解析节拍表与锁存告警。"""
+"""跑 iverilog 仿真与 yosys 综合；解析节拍表与锁存告警；维护勾齐轮快照。"""
 from __future__ import annotations
 
 import os
@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import DRILLS, INSTANCES
+from . import rounds as R
 
 
 @dataclass
@@ -35,6 +36,9 @@ class RingWorkspace:
         self.stats = RunStats()
         self._last_sim: dict[str, Any] | None = None
         self._last_synth: dict[str, Any] | None = None
+        # 勾齐轮：轮次号 -> 该轮的 sim/synth 槽位与元数据（同轮四面对拍的唯一凭据）
+        self.rounds: dict[str, dict[str, Any]] = {}
+        self.current_round_id: str | None = None
         self._iverilog = shutil.which("iverilog")
         self._vvp = shutil.which("vvp")
         self._yosys = shutil.which("yosys")
@@ -49,6 +53,7 @@ class RingWorkspace:
             "说明": "缺工具时门闩记为未过，须在容器内安装工具链。",
         }
 
+    # ------------------------------------------------------------------ 解析
     def _parse_rows(self, log: str) -> list[dict[str, Any]]:
         rows = []
         pat = re.compile(
@@ -73,34 +78,43 @@ class RingWorkspace:
             )
         return rows
 
-    def run_sim(self) -> dict[str, Any]:
+    # ------------------------------------------------------------------ 仿真
+    def run_sim(self, scenario: str | None = None, round_id: str | None = None,
+                order: str | None = None, seq: int | None = None) -> dict[str, Any]:
+        """跑一次仿真。scenario 为空时用原始整包测试台（兼容演阵 A01-A12）；
+        指定场景时用 tb_ring_rounds.v 的勾齐轮剧本并做三向逐拍对拍。"""
+        if scenario:
+            return self._run_scenario_sim(scenario, round_id, order, seq)
+        return self._run_legacy_sim()
+
+    def _sim_failure_out(self, t0: float, reason: str, *, missing_tool: bool = False) -> dict[str, Any]:
+        self.stats.process_faults += 1
+        ms = (time.perf_counter() - t0) * 1000
+        self.stats.last_sim_ms = ms
+        self.stats.sim_count += 1
+        out = {
+            "通过": False,
+            "失败条数": 1,
+            "耗时毫秒": round(ms, 2),
+            "节拍": [],
+            "日志摘要": reason,
+            "末态水位": None,
+            "末态满": None,
+            "末态空": None,
+        }
+        self._last_sim = out
+        self.stats.history.append({"时间": time.strftime("%Y-%m-%d %H:%M:%S"), "动作": "仿真", "结果": "未过"})
+        return out
+
+    def _run_legacy_sim(self) -> dict[str, Any]:
         t0 = time.perf_counter()
         if not (self._iverilog and self._vvp):
-            self.stats.process_faults += 1
-            self.stats.sim_count += 1
-            ms = (time.perf_counter() - t0) * 1000
-            self.stats.last_sim_ms = ms
-            out = {
-                "通过": False,
-                "失败条数": 1,
-                "耗时毫秒": round(ms, 2),
-                "节拍": [],
-                "日志摘要": "未找到仿真器，无法跑波形对拍",
-                "末态水位": None,
-                "末态满": None,
-                "末态空": None,
-            }
-            self._last_sim = out
-            self.stats.history.append({"时间": time.strftime("%Y-%m-%d %H:%M:%S"), "动作": "仿真", "结果": "未过"})
-            return out
+            return self._sim_failure_out(t0, "未找到仿真器，无法跑波形对拍", missing_tool=True)
 
         with tempfile.TemporaryDirectory(prefix="ringfifo-sim-") as td:
             out_vvp = Path(td) / "tb.vvp"
             cmd_c = [
-                self._iverilog,
-                "-g2012",
-                "-o",
-                str(out_vvp),
+                self._iverilog, "-g2012", "-o", str(out_vvp),
                 str(self.rtl / "ring_fifo.v"),
                 str(self.rtl / "ring_fifo_top.v"),
                 str(self.tb / "tb_ring_fifo.v"),
@@ -112,27 +126,13 @@ class RingWorkspace:
                 r = subprocess.run([self._vvp, str(out_vvp)], capture_output=True, text=True, timeout=120)
                 log = (r.stdout or "") + (r.stderr or "")
             except Exception as ex:  # noqa: BLE001
-                self.stats.process_faults += 1
-                ms = (time.perf_counter() - t0) * 1000
-                self.stats.last_sim_ms = ms
-                self.stats.sim_count += 1
-                out = {
-                    "通过": False,
-                    "失败条数": 1,
-                    "耗时毫秒": round(ms, 2),
-                    "节拍": [],
-                    "日志摘要": f"仿真异常: {ex}",
-                    "末态水位": None,
-                    "末态满": None,
-                    "末态空": None,
-                }
-                self._last_sim = out
-                return out
+                return self._sim_failure_out(t0, f"仿真异常: {ex}")
 
         rows = self._parse_rows(log)
         fail_n = 0
-        if re.search(r"FAIL\s+count=(\d+)", log):
-            fail_n = int(re.search(r"FAIL\s+count=(\d+)", log).group(1))
+        m = re.search(r"FAIL\s+count=(\d+)", log)
+        if m:
+            fail_n = int(m.group(1))
         elif "PASS all" not in log:
             fail_n = max(1, len(re.findall(r"^FAIL", log, re.M)))
         last = rows[-1] if rows else None
@@ -150,17 +150,101 @@ class RingWorkspace:
             "末态空": last["空"] if last else None,
         }
         self._last_sim = out
-        self.stats.history.append(
-            {
-                "时间": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "动作": "仿真",
-                "耗时毫秒": round(ms, 2),
-                "结果": "通过" if out["通过"] else "未过",
-            }
-        )
+        self.stats.history.append({
+            "时间": time.strftime("%Y-%m-%d %H:%M:%S"), "动作": "仿真",
+            "耗时毫秒": round(ms, 2), "结果": "通过" if out["通过"] else "未过",
+        })
         return out
 
-    def run_synth(self) -> dict[str, Any]:
+    def _run_scenario_sim(self, scenario: str, round_id: str | None,
+                          order: str | None, seq: int | None) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        spec = R.SCENARIOS.get(scenario)
+        if spec is None:
+            return self._sim_failure_out(t0, f"未知勾齐场景 {scenario}")
+        sid = int(spec["sid"])
+        if not (self._iverilog and self._vvp):
+            out = self._sim_failure_out(t0, "未找到仿真器，无法跑勾齐轮对拍")
+            if round_id:
+                self.attach_sim(round_id, out, scenario, order, seq)
+            return out
+
+        with tempfile.TemporaryDirectory(prefix="ringfifo-round-") as td:
+            out_vvp = Path(td) / "round.vvp"
+            cmd_c = [
+                self._iverilog, "-g2012", "-o", str(out_vvp),
+                str(self.rtl / "ring_fifo.v"),
+                str(self.rtl / "ring_fifo_top.v"),
+                str(self.tb / "tb_ring_rounds.v"),
+            ]
+            try:
+                c = subprocess.run(cmd_c, capture_output=True, text=True, timeout=120)
+                if c.returncode != 0:
+                    raise RuntimeError((c.stdout or "") + (c.stderr or ""))
+                r = subprocess.run(
+                    [self._vvp, str(out_vvp), f"+SID={sid}"],
+                    capture_output=True, text=True, timeout=120,
+                )
+                log = (r.stdout or "") + (r.stderr or "")
+                if r.returncode != 0:
+                    raise RuntimeError(f"vvp 退出码 {r.returncode}: {log[-800:]}")
+            except Exception as ex:  # noqa: BLE001
+                out = self._sim_failure_out(t0, f"勾齐轮仿真异常: {ex}")
+                out["场景"] = scenario
+                if round_id:
+                    self.attach_sim(round_id, out, scenario, order, seq)
+                return out
+
+        rows, meta = R.parse_round_log(log)
+        check = R.reference_check(rows)
+        miles = R.milestone_check(scenario, rows)
+        iso = R.isolation_check(rows) if scenario == "ISO_SWITCH" else None
+
+        tb_ok = bool(meta["TB通过"]) and int(meta["TB末计数失败"]) == 0 and not meta["TB失败检查"]
+        mile_ok = bool(miles) and all(x["命中"] for x in miles)
+        iso_ok = iso["通过"] if iso is not None else True
+        defect_n = (
+            int(check["不一致数"])
+            + (0 if tb_ok else max(1, int(meta["TB末计数失败"]), len(meta["TB失败检查"])))
+            + sum(1 for x in miles if not x["命中"])
+            + (0 if iso_ok else 1)
+        )
+        last = rows[-1] if rows else None
+        ms = (time.perf_counter() - t0) * 1000
+        self.stats.last_sim_ms = ms
+        self.stats.sim_count += 1
+        ok = defect_n == 0 and bool(rows)
+        out = {
+            "通过": ok,
+            "失败条数": defect_n,
+            "耗时毫秒": round(ms, 2),
+            "节拍": rows,
+            "日志摘要": (
+                f"勾齐轮 {scenario} 通过：{len(rows)} 拍三向对拍全一致"
+                if ok else f"勾齐轮 {scenario} 未过：缺陷 {defect_n} 处"
+            ),
+            "末态水位": last["水位"] if last else None,
+            "末态满": last["满"] if last else None,
+            "末态空": last["空"] if last else None,
+            "场景": scenario,
+            "轮次": round_id,
+            "TB结论": meta,
+            "对拍": check,
+            "里程碑": miles,
+            "隔离核对": iso,
+            "原始日志尾部": "\n".join(log.splitlines()[-6:]),
+        }
+        self._last_sim = out
+        self.stats.history.append({
+            "时间": time.strftime("%Y-%m-%d %H:%M:%S"), "动作": f"仿真/{scenario}",
+            "耗时毫秒": round(ms, 2), "结果": "通过" if ok else "未过",
+        })
+        if round_id:
+            self.attach_sim(round_id, out, scenario, order, seq)
+        return out
+
+    # ------------------------------------------------------------------ 综合
+    def run_synth(self, round_id: str | None = None) -> dict[str, Any]:
         t0 = time.perf_counter()
         if not self._yosys:
             self.stats.process_faults += 1
@@ -168,43 +252,47 @@ class RingWorkspace:
             ms = (time.perf_counter() - t0) * 1000
             self.stats.last_synth_ms = ms
             out = {
-                "通过": False,
-                "锁存告警": 1,
-                "耗时毫秒": round(ms, 2),
+                "通过": False, "锁存告警": 1, "耗时毫秒": round(ms, 2),
                 "说明": "未找到综合器，无法检查锁存",
             }
             self._last_synth = out
+            if round_id:
+                self.attach_synth(round_id, out)
             return out
 
-        script = f"""
+        with tempfile.TemporaryDirectory(prefix="ringfifo-synth-") as td:
+            netlist = Path(td) / "ringfifo_synth_out.v"
+            # 与 synth/check_latches.ys 同口径：综合后导出网表，日志与网表双重查锁存
+            script = f"""
 read_verilog {self.rtl / 'ring_fifo.v'} {self.rtl / 'ring_fifo_top.v'}
 hierarchy -check -top ring_fifo_top
 proc; opt
-# 故意用 always 里的组合倾向检查：统计 dlatch 类单元
 synth -top ring_fifo_top
 stat
+write_verilog -noattr {netlist}
 """
-        try:
-            r = subprocess.run(
-                [self._yosys, "-Q", "-p", script],
-                capture_output=True,
-                text=True,
-                timeout=180,
-                cwd=str(self.root),
-            )
-            log = (r.stdout or "") + (r.stderr or "")
-        except Exception as ex:  # noqa: BLE001
-            self.stats.process_faults += 1
-            ms = (time.perf_counter() - t0) * 1000
-            self.stats.last_synth_ms = ms
-            self.stats.synth_count += 1
-            out = {"通过": False, "锁存告警": 1, "耗时毫秒": round(ms, 2), "说明": f"综合异常: {ex}"}
-            self._last_synth = out
-            return out
+            try:
+                r = subprocess.run(
+                    [self._yosys, "-Q", "-p", script],
+                    capture_output=True, text=True, timeout=180, cwd=str(self.root),
+                )
+                log = (r.stdout or "") + (r.stderr or "")
+                net_text = netlist.read_text(errors="replace") if netlist.exists() else ""
+            except Exception as ex:  # noqa: BLE001
+                self.stats.process_faults += 1
+                ms = (time.perf_counter() - t0) * 1000
+                self.stats.last_synth_ms = ms
+                self.stats.synth_count += 1
+                out = {"通过": False, "锁存告警": 1, "耗时毫秒": round(ms, 2), "说明": f"综合异常: {ex}"}
+                self._last_synth = out
+                if round_id:
+                    self.attach_synth(round_id, out)
+                return out
 
-        # 只认推断锁存与 $_DLATCH 单元；避免把日志里普通英文误计
         latch_hits = len(re.findall(r"inferred latch", log, re.I))
         latch_hits += len(re.findall(r"\$_DLATCH", log))
+        latch_hits += len(re.findall(r"\$_DLATCH", net_text))
+        latch_hits += len(re.findall(r"(?i)\bdlatche?\b", net_text))
         ms = (time.perf_counter() - t0) * 1000
         self.stats.last_synth_ms = ms
         self.stats.synth_count += 1
@@ -213,19 +301,112 @@ stat
             "通过": ok,
             "锁存告警": latch_hits,
             "耗时毫秒": round(ms, 2),
-            "说明": "综合无锁存告警" if ok else f"综合未过或出现锁存告警 {latch_hits}",
+            "说明": "综合无锁存告警，锁存门清零" if ok else f"综合未过或出现锁存告警 {latch_hits}",
+            "yosys返回码": r.returncode,
+            "网表导出": bool(net_text),
         }
         self._last_synth = out
-        self.stats.history.append(
-            {
-                "时间": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "动作": "综合",
-                "耗时毫秒": round(ms, 2),
-                "结果": "通过" if ok else "未过",
-            }
-        )
+        self.stats.history.append({
+            "时间": time.strftime("%Y-%m-%d %H:%M:%S"), "动作": "综合",
+            "耗时毫秒": round(ms, 2), "结果": "通过" if ok else "未过",
+        })
+        if round_id:
+            self.attach_synth(round_id, out)
         return out
 
+    # ------------------------------------------------------------------ 轮次
+    def ensure_round(self, rid: str, scenario: str | None = None,
+                     order: str | None = None, seq: int | None = None) -> dict[str, Any]:
+        rec = self.rounds.get(rid)
+        if rec is None:
+            rec = {
+                "轮次id": rid,
+                "顺序": order or "未指定",
+                "序号": seq,
+                "场景": scenario,
+                "创建时间": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "sim": None,
+                "synth": None,
+            }
+            self.rounds[rid] = rec
+        if scenario:
+            rec["场景"] = scenario
+        if order:
+            rec["顺序"] = order
+        if seq is not None:
+            rec["序号"] = seq
+        self.current_round_id = rid
+        return rec
+
+    def attach_sim(self, rid: str, sim: dict[str, Any], scenario: str | None = None,
+                   order: str | None = None, seq: int | None = None) -> dict[str, Any]:
+        rec = self.ensure_round(rid, scenario or sim.get("场景"), order, seq)
+        rec["sim"] = sim
+        return rec
+
+    def attach_synth(self, rid: str, synth: dict[str, Any]) -> dict[str, Any]:
+        rec = self.ensure_round(rid)
+        rec["synth"] = synth
+        return rec
+
+    def round_board_view(self, rec: dict[str, Any]) -> dict[str, Any]:
+        """水位牌：只取本轮 sim 的波迹末行作为权威读数，并附逐拍对拍结论。"""
+        sim = rec.get("sim") or {}
+        rows = sim.get("节拍") or []
+        last = rows[-1] if rows else None
+        scen = rec.get("场景") or sim.get("场景")
+        spec = R.SCENARIOS.get(scen or "", {})
+        tier = last["深度档"] if last else spec.get("主档位")
+        depth = R.TIER_DEPTH.get(int(tier)) if tier is not None else None
+        check = sim.get("对拍") or {}
+        occ = last.get("参考占用") if last and last.get("参考占用") is not None else (
+            last["水位"] if last else None
+        )
+        return {
+            "轮次": rec["轮次id"],
+            "场景": scen,
+            "场景名": spec.get("标题"),
+            "顺序": rec.get("顺序"),
+            "序号": rec.get("序号"),
+            "时间": rec.get("创建时间"),
+            "深度档": tier,
+            "档位": tier,
+            "深度": depth,
+            "水位": last["水位"] if last else None,
+            "占用": occ,
+            "满": last["满"] if last else None,
+            "空": last["空"] if last else None,
+            "几乎满": last["几乎满"] if last else None,
+            "几乎空": last["几乎空"] if last else None,
+            "牌波逐拍一致": bool(check.get("全部一致")),
+            "对拍不一致数": check.get("不一致数", 0),
+            "对拍拍数": len(rows),
+            "仿真通过": sim.get("通过"),
+            "说明": f"本轮 {scen} 波迹末行权威读数；每拍占用已与水位三向对拍。",
+        }
+
+    def round_wave_view(self, rec: dict[str, Any]) -> dict[str, Any]:
+        sim = rec.get("sim") or {}
+        return {
+            "轮次": rec["轮次id"],
+            "场景": rec.get("场景") or sim.get("场景"),
+            "节拍": sim.get("节拍") or [],
+            "摘要": sim.get("日志摘要"),
+            "通过": sim.get("通过"),
+            "对拍": sim.get("对拍"),
+            "里程碑": sim.get("里程碑"),
+            "隔离核对": sim.get("隔离核对"),
+        }
+
+    def run_round(self, rid: str, scenario: str, order: str = "界面",
+                  seq: int | None = None) -> dict[str, Any]:
+        """界面「执行勾齐轮」一键编排：先仿真后综合，槽位挂同一轮次号。"""
+        self.ensure_round(rid, scenario, order, seq)
+        self.run_sim(scenario=scenario, round_id=rid, order=order, seq=seq)
+        self.run_synth(round_id=rid)
+        return self.rounds[rid]
+
+    # ------------------------------------------------------------------ 旧视图
     def level_view(self) -> dict[str, Any]:
         sim = self._last_sim or self.run_sim()
         return {
@@ -249,7 +430,6 @@ stat
         ok = False
         detail = ""
         last_rows = sim.get("节拍") or []
-        last = last_rows[-1] if last_rows else None
         if code == "A08":
             ok = bool(sim.get("通过"))
             detail = sim.get("日志摘要") or ""
@@ -260,7 +440,6 @@ stat
             ok = any(r["满"] == "是" and r["水位"] == 8 and r["深度档"] == 0 for r in last_rows)
             detail = "浅环满态可见" if ok else "未见满态"
         elif code == "A06":
-            # 浅环段内出现复位清零（满态之后再空）
             saw_full = False
             ok = False
             for r in last_rows:
@@ -280,7 +459,6 @@ stat
             ok = any(r["深度档"] == 0 and r["水位"] == 3 for r in last_rows)
             detail = "半出队回落可见" if ok else "未见水位三"
         elif code == "A02":
-            # 满后继续写水位不变：找满态后续同水位
             ok = False
             for i, r in enumerate(last_rows):
                 if r["满"] == "是" and r["深度档"] == 0:

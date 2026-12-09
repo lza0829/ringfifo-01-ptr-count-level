@@ -1,0 +1,27 @@
+## 前端构建产物 + 代理 HTTP 冒烟
+时间: 2026-12-09 11:39:13 +0800
+助手: /home/node/venv/bin/python /workspace/verify/serve_frontend.py --host 127.0.0.1 --port 8021
+后端: http://127.0.0.1:13020 (环队 FastAPI)
+
+[GET /] index.html
+  HTTP 200 | text/html; charset=utf-8 | 682 bytes | 0.043595s
+  head: <!doctype html> <html lang="zh-CN">   <head>     <meta charset="UTF-8" />     <meta name="viewport" content="width=devic
+
+[GET /assets/index-D06-PZuq.js] hashed JS
+  HTTP 200 | text/javascript; charset=utf-8 | 161290 bytes | 0.148518s
+  head: (function(){const t=document.createElement("link").relList;i
+
+[GET /assets/index-DDrK0O63.css] hashed CSS
+  HTTP 200 | text/css; charset=utf-8 | 7230 bytes | 0.057146s
+  head: :root{--void: #12161c;--frame: #1c2430;--plate: #f0ebe3;--pl
+
+[GET /api/health] proxied health
+  HTTP 200 | application/json | 37 bytes | 0.009483s
+  body: {"状态":"正常","服务":"环队"}
+
+[GET /api/round/latest] proxied latest round
+  HTTP 200 | application/json | 21407 bytes | 0.012570s
+  latest rid: YI-07-ISO_SWITCH-20261209_111947 | 四者勾齐: True | 对齐项: 7
+
+SPA fallback: HTTP 200 682 bytes
+SPA fallback 内容与 /index.html 一致: YES

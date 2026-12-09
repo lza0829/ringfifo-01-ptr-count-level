@@ -387,3 +387,96 @@ body {
   .twin { grid-template-columns: 1fr; }
   .meter-row { grid-template-columns: 1fr; }
 }
+
+/* ---------- 勾齐轮同轮状态条 ---------- */
+.brand-mark-text h1 { margin: 0; }
+
+.round-bar {
+  border: 1px solid #b7ad9f;
+  border-left-width: 5px;
+  background: rgba(255, 252, 247, 0.72);
+  padding: 0.7rem 0.9rem;
+  margin-bottom: 1rem;
+}
+.round-bar.green { border-left-color: var(--ok); }
+.round-bar.red { border-left-color: var(--bad); background: rgba(255, 240, 238, 0.85); }
+
+.rb-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 0.9rem;
+  margin-bottom: 0.55rem;
+}
+.rb-title {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-weight: 500;
+  font-size: 0.95rem;
+  color: var(--ink);
+}
+.rb-scene { color: var(--muted); font-size: 0.88rem; }
+
+.rb-dots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.9rem;
+}
+.rb-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.82rem;
+  color: var(--ink);
+}
+.rb-dot i {
+  width: 0.62rem;
+  height: 0.62rem;
+  border-radius: 50%;
+  display: inline-block;
+}
+.rb-dot.ok i { background: var(--ok); box-shadow: 0 0 0 3px rgba(47, 107, 79, 0.18); }
+.rb-dot.bad i { background: var(--bad); box-shadow: 0 0 0 3px rgba(161, 58, 58, 0.18); }
+.rb-dot.bad { color: var(--bad); }
+
+.rb-reasons {
+  margin: 0.5rem 0 0;
+  padding-left: 1.1rem;
+  color: var(--bad);
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.ok-text { color: var(--ok); font-weight: 500; }
+.bad-text { color: var(--bad); font-weight: 500; }
+
+.wave-board tr.row-mismatch { background: rgba(161, 58, 58, 0.22); }
+.occ-ok { color: #9fd4b8; }
+.occ-bad { color: #ff9c9c; font-weight: 700; }
+
+.limit-row .meter small { font-size: 0.72rem; color: var(--muted); }
+
+.round-console {
+  border: 1px solid #b7ad9f;
+  background: rgba(255, 252, 247, 0.7);
+  padding: 0.9rem 1rem;
+  margin-top: 0.4rem;
+}
+.round-console h3 { margin: 0 0 0.35rem; font-size: 1.05rem; }
+.rc-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.6rem;
+}
+.rc-select {
+  flex: 1 1 22rem;
+  min-width: 16rem;
+  padding: 0.45rem 0.6rem;
+  font: inherit;
+  font-size: 0.88rem;
+  border: 1px solid #b7ad9f;
+  background: #fffdf8;
+  color: var(--ink);
+}
+

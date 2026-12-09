@@ -1,0 +1,8 @@
+run_id=20261209_111947
+passed=True
+red_all_passed=True
+all_green=True
+coverage={'JIA轮数': 7, 'YI轮数': 7, 'ISO轮数': 2, 'tier_rounds': {0: 4, 1: 4, 2: 6}, 'core_tier_rounds': {0: 4, 1: 4, 2: 4}, 'count_rise_all': True}
+timestamp_separable=True
+green_txt=/workspace/verify/exports/GREEN_四者同轮勾齐_20261209_112218.txt
+report=/workspace/verify/exports/protocol_report.json
